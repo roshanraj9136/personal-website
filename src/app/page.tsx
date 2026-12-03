@@ -1,15 +1,5 @@
-import DocumentView from '@/components/ui/DocumentView'
-import HyperSite from '@/components/ui/HyperSite'
+import Portfolio from '@/components/portfolio/Portfolio'
 
 export default function Home() {
-  return (
-    <>
-      <a className="skip" href="#document">
-        Skip the 4D scene and read the text
-      </a>
-      <HyperSite />
-      {/* Always rendered, never injected: see the note in DocumentView. */}
-      <DocumentView />
-    </>
-  )
+  return <Portfolio />
 }

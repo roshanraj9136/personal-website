@@ -1,328 +1,296 @@
-// Loads the site in Chromium and checks the 4D scene genuinely renders and
-// genuinely navigates: no shader errors, light in the canvas at every one of
-// the eight cells, the rotation advancing, and the text version present in the
-// HTML for crawlers and screen readers.
-//
-//   node tests/verify-render.mjs
-//   VERIFY_URL=https://example.vercel.app node tests/verify-render.mjs
-//
-// Screenshots land in tests/shots for eyeballing.
-
+// Exercise the production portfolio, including narrow phones and no JavaScript.
+// npm run verify:render, or VERIFY_URL=http://localhost:3100 node tests/verify-render.mjs
+import assert from 'node:assert/strict'
 import { chromium } from 'playwright'
 import { mkdir, writeFile } from 'node:fs/promises'
-import { spawn, spawnSync } from 'node:child_process'
+import { spawn } from 'node:child_process'
+import { createServer } from 'node:net'
+import { createRequire } from 'node:module'
 
-const PORT = 4321
-const REMOTE = process.env.VERIFY_URL
-const BASE = REMOTE ?? `http://127.0.0.1:${PORT}`
-const SHOTS = 'tests/shots'
-const CELLS = 8
-
-/** Kills whatever holds the port.
- *
- *  `next start` runs through a shell, so killing the returned process kills the
- *  npx wrapper and leaves the real server alive. The orphan keeps the port,
- *  answers the next run's health check instantly, and serves a .next directory
- *  the next build has already replaced, which looks like blanket 500s. */
-function freePort() {
-  spawnSync(
-    'cmd',
-    ['/c', `for /f "tokens=5" %a in ('netstat -ano ^| findstr LISTENING ^| findstr :${PORT}') do taskkill /F /PID %a`],
-    { stdio: 'ignore' },
-  )
+const require = createRequire(import.meta.url)
+const shots = 'tests/shots'
+const checks = []
+let server
+let browser
+let base = process.env.VERIFY_URL
+let serverOutput = ''
+const check = (label, condition) => {
+  assert.ok(condition, label)
+  checks.push(label)
+  console.log(`PASS ${label}`)
 }
 
-function waitForServer(url, timeoutMs = 90000) {
-  const started = Date.now()
-  return new Promise((resolve, reject) => {
-    const attempt = () => {
-      fetch(url)
-        .then((r) => (r.status < 500 ? resolve() : Promise.reject(new Error(`status ${r.status}`))))
-        .catch(() => {
-          if (Date.now() - started > timeoutMs) reject(new Error('server did not start cleanly'))
-          else setTimeout(attempt, 500)
-        })
+async function freePort() {
+  const listener = createServer()
+  await new Promise((resolve) => listener.listen(0, '127.0.0.1', resolve))
+  const port = listener.address().port
+  await new Promise((resolve) => listener.close(resolve))
+  return port
+}
+
+async function waitForServer() {
+  for (let attempt = 0; attempt < 90; attempt++) {
+    if (server && server.exitCode !== null)
+      throw new Error(`Server exited: ${serverOutput}`)
+    try {
+      if ((await fetch(base, { signal: AbortSignal.timeout(2000) })).ok) return
+    } catch {
+      /* Startup is still in progress. */
     }
-    attempt()
-  })
-}
-
-/** Direct evidence that a page drew: read the canvas back and measure it.
- *  Retries, because the first readback after a change can land before the
- *  compositor has presented a frame. Needs preserveDrawingBuffer, which the
- *  scene enables under ?debug. */
-async function canvasStats(target, attempts = 25) {
-  let last = null
-  for (let i = 0; i < attempts; i++) {
-    last = await target.evaluate(() => {
-      const canvas = document.querySelector('.stage__canvas canvas')
-      if (!canvas) return null
-      const flat = document.createElement('canvas')
-      flat.width = 400
-      flat.height = 250
-      const ctx = flat.getContext('2d')
-      ctx.drawImage(canvas, 0, 0, flat.width, flat.height)
-      const { data } = ctx.getImageData(0, 0, flat.width, flat.height)
-      let sum = 0
-      let lit = 0
-      let max = 0
-      for (let p = 0; p < data.length; p += 4) {
-        const v = (data[p] + data[p + 1] + data[p + 2]) / 3
-        sum += v
-        if (v > max) max = v
-        if (v > 20) lit++
-      }
-      const count = data.length / 4
-      return { mean: +(sum / count).toFixed(2), max, lit: +((lit / count) * 100).toFixed(1) }
-    })
-    if (last && last.max > 40 && last.lit > 0.5) return last
-    await target.waitForTimeout(300)
+    await new Promise((resolve) => setTimeout(resolve, 500))
   }
-  return last
-}
-
-const failures = []
-const notes = []
-
-function check(label, ok, detail = '') {
-  const line = `${ok ? 'PASS' : 'FAIL'}  ${label}${detail ? ` — ${detail}` : ''}`
-  console.log(line)
-  if (!ok) failures.push(line)
-}
-
-await mkdir(SHOTS, { recursive: true })
-
-let server = null
-if (REMOTE) {
-  console.log(`verifying deployed site: ${REMOTE}\n`)
-} else {
-  freePort()
-  console.log('starting production server...')
-  server = spawn('npx', ['next', 'start', '-p', String(PORT)], { cwd: process.cwd(), shell: true, stdio: 'ignore' })
+  throw new Error(`Server did not become ready: ${serverOutput}`)
 }
 
 try {
-  await waitForServer(BASE)
-  if (!REMOTE) console.log('server up\n')
-
-  const browser = await chromium.launch({
-    args: ['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'],
+  await mkdir(shots, { recursive: true })
+  if (!base) {
+    const port = await freePort()
+    base = `http://127.0.0.1:${port}`
+    server = spawn(
+      process.execPath,
+      [
+        require.resolve('next/dist/bin/next'),
+        'start',
+        '--hostname',
+        '127.0.0.1',
+        '-p',
+        String(port),
+      ],
+      { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true },
+    )
+    server.stdout.on('data', (chunk) => {
+      serverOutput += chunk
+    })
+    server.stderr.on('data', (chunk) => {
+      serverOutput += chunk
+    })
+  }
+  await waitForServer()
+  const html = await (await fetch(base)).text()
+  check(
+    'all projects and contact details are in server-rendered HTML',
+    [
+      'MiniLang',
+      'Fault-Tolerant Load Balancer',
+      'AlgoRace',
+      'NISHAD',
+      'RateMyCourse',
+      'roshanr@iitbhilai.ac.in',
+    ].every((text) => html.includes(text)),
+  )
+  browser = await chromium.launch()
+  const context = await browser.newContext({
+    viewport: { width: 1440, height: 1000 },
+    permissions: ['clipboard-read', 'clipboard-write'],
   })
-  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } })
-
-  const consoleErrors = []
-  const pageErrors = []
+  const page = await context.newPage()
+  const errors = []
   const badResponses = []
-  page.on('console', (m) => m.type() === 'error' && consoleErrors.push(m.text()))
-  page.on('pageerror', (e) => pageErrors.push(String(e)))
-  page.on('response', (r) => r.status() >= 400 && badResponses.push(`${r.status()} ${r.url()}`))
-
-  // --- the text version must be in the HTML, before any JS runs ---------
-  const rawHtml = await (await fetch(`${BASE}/`)).text()
-  check('server HTML contains the full text version', rawHtml.includes('id="document"'))
+  page.on('pageerror', (error) => errors.push(error.message))
+  page.on('console', (message) => {
+    if (message.type() === 'error') errors.push(message.text())
+  })
+  page.on('response', (response) => {
+    if (response.status() >= 400)
+      badResponses.push(`${response.status()} ${response.url()}`)
+  })
+  await page.goto(base, { waitUntil: 'networkidle' })
+  await page.evaluate(() => document.fonts.ready)
+  await page.locator('.sculpture').evaluate((image) => image.decode())
   check(
-    'every project is in the server HTML, so crawlers see it',
-    ['NISHAD', 'MiniLang', 'Load Balancer', 'AlgoRace', 'RateMyCourse'].every((name) => rawHtml.includes(name)),
-    'all 5 projects',
+    'new page title and hero are visible',
+    (await page.title()).includes('Software Engineer') &&
+      (await page.getByRole('heading', { level: 1 }).isVisible()),
   )
-  check('contact details are in the server HTML', rawHtml.includes('roshanr@iitbhilai.ac.in'))
-
-  await page.goto(`${BASE}/?debug`, { waitUntil: 'load' })
-  await page.waitForTimeout(3000)
-
-  check('the 4D stage is present', await page.evaluate(() => Boolean(document.querySelector('.stage'))))
-  check('the canvas mounted', await page.evaluate(() => Boolean(document.querySelector('.stage__canvas canvas'))))
   check(
-    'the page itself does not scroll in 4D mode',
-    await page.evaluate(() => document.documentElement.dataset.reading === 'off' && getComputedStyle(document.body).overflow === 'hidden'),
+    'hero artwork loads without WebGL',
+    (await page
+      .locator('.sculpture')
+      .evaluate((image) => image.naturalWidth > 0)) &&
+      (await page.locator('canvas').count()) === 0,
   )
-
-  // --- walk the eight cells --------------------------------------------
-  const samples = []
-  for (let cell = 0; cell < CELLS; cell++) {
-    await page.evaluate((c) => window.__hyper.goTo(c), cell)
+  await page.keyboard.press('Tab')
+  check(
+    'keyboard users can reach the skip link first',
     await page
-      .waitForFunction(
-        (expected) => {
-          const state = window.__hyper?.state
-          return state && Math.abs(state.current - expected) < 0.08
-        },
-        cell,
-        { timeout: 20000 },
+      .getByRole('link', { name: 'Skip to content' })
+      .evaluate((link) => link === document.activeElement),
+  )
+  await page.keyboard.press('Enter')
+  check(
+    'skip link moves focus to main content',
+    await page
+      .locator('main')
+      .evaluate((main) => main === document.activeElement),
+  )
+  for (const [category, count] of [
+    ['Systems', 2],
+    ['Web apps', 1],
+    ['Applied ML', 1],
+    ['All work', 4],
+  ]) {
+    const button = page.getByRole('button', {
+      name: category,
+      exact: category !== 'All work',
+    })
+    await button.click()
+    await page.waitForFunction(
+      (expected) => document.querySelectorAll('.project').length === expected,
+      count,
+    )
+    check(
+      `${category} filter displays ${count} project(s)`,
+      (await page.locator('.project').count()) === count &&
+        (await button.getAttribute('aria-pressed')) === 'true',
+    )
+  }
+  for (const id of ['minilang', 'load-balancer', 'algorace', 'nishad']) {
+    const summary = page.locator(`#${id} summary`)
+    await summary.focus()
+    await page.keyboard.press('Enter')
+    check(
+      `${id} details open from the keyboard`,
+      await page.locator(`#${id} .project-details-body`).isVisible(),
+    )
+    check(
+      `${id} has working destination links`,
+      (await page.locator(`#${id} .project-links a`).count()) > 0,
+    )
+    await page.keyboard.press('Enter')
+  }
+  await page.getByRole('button', { name: 'Copy email address' }).click()
+  check(
+    'email copy succeeds with accessible feedback',
+    (await page.evaluate(() => navigator.clipboard.readText())) ===
+      'roshanr@iitbhilai.ac.in' &&
+      (await page.locator('.copy-feedback').innerText()) === 'Email copied',
+  )
+  await page.evaluate(() => {
+    Object.defineProperty(navigator.clipboard, 'writeText', {
+      configurable: true,
+      value: async () => {
+        throw new Error('Clipboard unavailable')
+      },
+    })
+  })
+  await page.getByRole('button', { name: 'Copy email address' }).click()
+  check(
+    'clipboard failure gives a usable fallback',
+    (await page.locator('.copy-feedback').innerText()).includes(
+      'Select the email',
+    ),
+  )
+  const resume = await fetch(`${base}/roshan-resume.pdf`)
+  check(
+    'resume PDF is served successfully',
+    resume.ok &&
+      resume.headers.get('content-type')?.includes('application/pdf'),
+  )
+  check(
+    'email link opens an email composer',
+    (await page.locator('.email-link').getAttribute('href')) ===
+      'mailto:roshanr@iitbhilai.ac.in',
+  )
+  check(
+    'all internal navigation targets exist',
+    await page.evaluate(() =>
+      [...document.querySelectorAll('a[href^="#"]')].every((link) =>
+        document.getElementById(link.getAttribute('href').slice(1)),
+      ),
+    ),
+  )
+
+  for (const width of [320, 390, 768, 1024, 1440]) {
+    await page.setViewportSize({ width, height: width < 600 ? 844 : 1000 })
+    await page.evaluate(() => window.scrollTo({ top: 0, behavior: 'instant' }))
+    check(
+      `no horizontal overflow at ${width}px`,
+      await page.evaluate(
+        () => document.documentElement.scrollWidth <= window.innerWidth,
+      ),
+    )
+    if (width === 390 || width === 1440) {
+      await page.waitForFunction(
+        () => !document.querySelector('.navigation a[aria-current]'),
       )
-      .catch(() => notes.push(`cell ${cell} did not converge in 20s`))
-
-    const probe = await page.evaluate(() => window.__hyper?.state ?? null)
-    const pixels = await canvasStats(page)
-    samples.push({ cell, probe, pixels })
-    await page.screenshot({ path: `${SHOTS}/cell-${cell}.png` })
+      await page.screenshot({
+        path: `${shots}/${width === 390 ? 'mobile' : 'desktop'}.png`,
+        fullPage: true,
+        animations: 'disabled',
+      })
+      await page.screenshot({
+        path: `${shots}/${width === 390 ? 'mobile-hero' : 'hero'}.png`,
+        animations: 'disabled',
+      })
+    }
   }
-
+  check('returning home clears the active section highlight', await page.locator('.navigation a[aria-current]').count() === 0)
+  await page.setViewportSize({ width: 390, height: 844 })
+  const menuButton = page.getByRole('button', { name: 'Open menu' })
+  await menuButton.click()
   check(
-    'every cell becomes the active cell in turn',
-    JSON.stringify(samples.map((s) => s.probe?.cell ?? -1)) === JSON.stringify([0, 1, 2, 3, 4, 5, 6, 7]),
-    `cells ${samples.map((s) => s.probe?.cell ?? -1).join(',')}`,
+    'mobile navigation opens',
+    await page.getByRole('navigation').isVisible(),
   )
-  check(
-    'shader programs compiled',
-    Math.max(...samples.map((s) => s.probe?.programs ?? 0)) > 0 ||
-      (await page.evaluate(() => window.__hyper?.programs ?? 0)) > 0,
-    `${await page.evaluate(() => window.__hyper?.programs ?? 0)} programs`,
-  )
-  check(
-    'the canvas contains the scene at every cell',
-    samples.every((s) => s.pixels && s.pixels.max > 40 && s.pixels.lit > 0.5),
-    samples.map((s) => (s.pixels ? `${s.pixels.lit}%` : 'null')).join(' '),
-  )
-  check(
-    'brightness stays in range, not blown out',
-    samples.every((s) => s.pixels && s.pixels.mean > 0.5 && s.pixels.mean < 130),
-    samples.map((s) => (s.pixels ? s.pixels.mean.toFixed(1) : 'null')).join(' '),
-  )
-  const accents = samples.map((s) => (s.probe?.accent ?? []).join(','))
-  check('accent colour follows the active project', new Set(accents).size >= 6, `${new Set(accents).size} distinct of 8`)
-  notes.push(`fps under software GL: ${samples.map((s) => s.probe?.fps ?? 0).join(',')}`)
-
-  // --- the rotation readout --------------------------------------------
-  const readout = await page.evaluate(() =>
-    Array.from(document.querySelectorAll('[data-plane]')).map((el) => ({
-      plane: el.dataset.plane,
-      text: el.textContent,
-      live: el.dataset.live,
-    })),
-  )
-  const live = readout.filter((r) => r.live === 'on')
-  check('the plane readout shows a live angle', live.length > 0, readout.map((r) => `${r.plane}=${r.text}`).join(' '))
-  check(
-    'navigation happens in the w-planes, so it is motion through the 4th dimension',
-    live.length > 0 && live.every((r) => r.plane.includes('w')),
-    live.map((r) => r.plane).join(','),
-  )
-
-  // --- labels are positioned by the projection -------------------------
-  const labels = await page.evaluate(() =>
-    Array.from(document.querySelectorAll('.labels__item')).map((el) => ({
-      transform: el.style.transform,
-      opacity: el.style.opacity,
-    })),
-  )
-  check('all 8 cell labels exist', labels.length === 8, `${labels.length} labels`)
-  check(
-    'labels are placed from the 4D projection',
-    labels.every((l) => l.transform.includes('translate3d')) && labels.some((l) => Number(l.opacity) > 0.4),
-    'positioned and visible',
-  )
-
-  // --- the rail navigates ----------------------------------------------
-  await page.evaluate(() => window.__hyper.goTo(0))
-  await page.waitForTimeout(600)
-  await page.click('.rail__item:nth-child(1)').catch(() => {})
-  const railButtons = await page.evaluate(() => document.querySelectorAll('.rail__item').length)
-  check('the rail offers all 8 cells as buttons', railButtons === 8, `${railButtons} buttons`)
-
-  await page.evaluate(() => document.querySelectorAll('.rail__item')[5].click())
-  await page.waitForTimeout(2200)
-  check(
-    'clicking the rail rotates to that cell',
-    (await page.evaluate(() => window.__hyper?.state?.cell)) === 5,
-    `cell ${await page.evaluate(() => window.__hyper?.state?.cell)}`,
-  )
-
-  // --- keyboard --------------------------------------------------------
-  await page.evaluate(() => window.__hyper.goTo(0))
-  await page.waitForTimeout(500)
-  await page.keyboard.press('ArrowRight')
-  await page.waitForTimeout(1600)
-  check(
-    'arrow keys turn the hypercube',
-    (await page.evaluate(() => window.__hyper?.state?.cell)) === 1,
-    `cell ${await page.evaluate(() => window.__hyper?.state?.cell)}`,
-  )
-  await page.keyboard.press('4')
-  await page.waitForTimeout(2000)
-  check(
-    'number keys jump to a cell',
-    (await page.evaluate(() => window.__hyper?.state?.cell)) === 3,
-    `cell ${await page.evaluate(() => window.__hyper?.state?.cell)}`,
-  )
-
-  // --- reading mode ----------------------------------------------------
-  await page.keyboard.press('r')
-  await page.waitForTimeout(700)
-  const readingOn = await page.evaluate(() => ({
-    flag: document.documentElement.dataset.reading,
-    scrolls: getComputedStyle(document.body).overflow !== 'hidden',
-    docVisible: document.querySelector('#document').getBoundingClientRect().height > 200,
-  }))
-  check('pressing R switches to the readable document', readingOn.flag === 'on' && readingOn.docVisible, JSON.stringify(readingOn))
-  check('the page scrolls again in reading mode', readingOn.scrolls)
-  await page.screenshot({ path: `${SHOTS}/reading.png`, fullPage: false })
   await page.keyboard.press('Escape')
-  await page.waitForTimeout(500)
   check(
-    'Escape returns to the 4D scene',
-    (await page.evaluate(() => document.documentElement.dataset.reading)) === 'off',
+    'Escape closes the mobile menu and restores focus',
+    !(await page.getByRole('navigation').isVisible()) &&
+      (await menuButton.evaluate(
+        (button) => button === document.activeElement,
+      )),
+  )
+  await menuButton.click()
+  await page
+    .getByRole('navigation')
+    .getByRole('link', { name: 'About', exact: true })
+    .click()
+  check(
+    'mobile navigation links close the menu and navigate',
+    !(await page.getByRole('navigation').isVisible()) &&
+      new URL(page.url()).hash === '#about',
   )
 
-  // --- errors ----------------------------------------------------------
-  const shaderErrors = consoleErrors.filter((t) => /shader|glsl|webgl|program|compile/i.test(t))
-  check('no shader or WebGL errors', shaderErrors.length === 0, shaderErrors.slice(0, 3).join(' | ') || 'clean')
-  check('no uncaught page errors', pageErrors.length === 0, pageErrors.slice(0, 3).join(' | ') || 'clean')
-  check('every request succeeded', badResponses.length === 0, badResponses.slice(0, 4).join(' | ') || 'clean')
-  if (consoleErrors.length) notes.push(`console errors: ${consoleErrors.slice(0, 4).join(' | ')}`)
-
-  // --- reduced motion --------------------------------------------------
-  const calm = await browser.newPage({ viewport: { width: 1440, height: 900 }, reducedMotion: 'reduce' })
-  const calmErrors = []
-  calm.on('pageerror', (e) => calmErrors.push(String(e)))
-  await calm.goto(`${BASE}/?debug`, { waitUntil: 'load' })
-  await calm.waitForTimeout(2600)
-  await calm.evaluate(() => window.__hyper.goTo(3))
-  await calm.waitForTimeout(1200)
-  const calmPixels = await canvasStats(calm)
+  await page.emulateMedia({ reducedMotion: 'reduce' })
   check(
-    'renders with prefers-reduced-motion',
-    Boolean(calmPixels) && calmPixels.max > 40 && calmPixels.lit > 0.5,
-    calmPixels ? `lit=${calmPixels.lit}% mean=${calmPixels.mean}` : 'no canvas',
+    'reduced motion disables animation and smooth scrolling',
+    await page.evaluate(
+      () =>
+        getComputedStyle(document.querySelector('.sculpture')).animationName ===
+          'none' &&
+        getComputedStyle(document.documentElement).scrollBehavior === 'auto',
+    ),
+  )
+  const nojs = await browser.newPage({
+    javaScriptEnabled: false,
+    viewport: { width: 390, height: 844 },
+  })
+  await nojs.goto(base)
+  check(
+    'projects and email remain readable without JavaScript',
+    (await nojs.locator('.project').count()) === 4 &&
+      (await nojs.locator('.email-link').isVisible()),
+  )
+  await nojs.locator('#minilang summary').click()
+  check(
+    'native project details work without JavaScript',
+    await nojs.locator('#minilang .project-details-body').isVisible(),
   )
   check(
-    'reduced motion jumps straight to the cell, with no drift',
-    (await calm.evaluate(() => window.__hyper?.state?.cell)) === 3,
+    'no browser errors or failed asset requests',
+    errors.length === 0 && badResponses.length === 0,
   )
-  check('no errors under reduced motion', calmErrors.length === 0, calmErrors.slice(0, 2).join(' | ') || 'clean')
-  await calm.screenshot({ path: `${SHOTS}/reduced-motion.png` })
-
-  // --- phone -----------------------------------------------------------
-  const mobile = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true })
-  const mobileErrors = []
-  mobile.on('pageerror', (e) => mobileErrors.push(String(e)))
-  await mobile.goto(`${BASE}/?debug`, { waitUntil: 'load' })
-  await mobile.waitForTimeout(2600)
-  await mobile.evaluate(() => window.__hyper.goTo(2))
-  await mobile.waitForTimeout(1600)
-  const mobilePixels = await canvasStats(mobile)
-  check(
-    'renders on a phone viewport',
-    Boolean(mobilePixels) && mobilePixels.max > 40 && mobilePixels.lit > 0.5,
-    mobilePixels ? `lit=${mobilePixels.lit}% mean=${mobilePixels.mean}` : 'no canvas',
+  await writeFile(
+    `${shots}/report.json`,
+    JSON.stringify({ checks, errors, badResponses }, null, 2),
   )
-  check('no errors on mobile', mobileErrors.length === 0, mobileErrors.slice(0, 2).join(' | ') || 'clean')
-  await mobile.screenshot({ path: `${SHOTS}/mobile.png` })
-
-  await writeFile(`${SHOTS}/report.json`, JSON.stringify({ samples, readout, labels, consoleErrors, pageErrors, badResponses, notes }, null, 2))
-  await browser.close()
+  console.log(`\n${checks.length} portfolio checks passed.`)
 } finally {
-  if (server) {
-    if (server.pid) spawnSync('taskkill', ['/F', '/T', '/PID', String(server.pid)], { stdio: 'ignore' })
-    freePort()
+  if (browser) await browser.close()
+  if (server && server.exitCode === null) {
+    const exited = new Promise((resolve) => server.once('exit', resolve))
+    server.kill()
+    await exited
   }
 }
-
-console.log('\nnotes:')
-for (const note of notes) console.log(`  ${note}`)
-
-if (failures.length) {
-  console.log(`\n${failures.length} CHECK(S) FAILED`)
-  process.exit(1)
-}
-console.log('\nAll render checks passed.')
